@@ -46,6 +46,13 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <h3>0.1.5</h3>
+    <ul>
+        <li><b>Fix:</b> IDE freeze / high CPU when Pi modifies many files — changed files are no longer opened from inside the VFS write action</li>
+        <li>Auto-open is now debounced and batched, skips already open files and ignored folders (.idea, .git, .venv, build, node_modules, …)</li>
+        <li>Diff previews are opened outside the write action and no longer duplicate on every save</li>
+        <li>Terminal polling timers are stopped when the session resets or the project closes</li>
+    </ul>
     <h3>0.1.1</h3>
     <ul>
         <li>Pi now opens as a tab inside the Terminal tool window (alongside Local)</li>
@@ -68,11 +75,7 @@
     <depends>org.jetbrains.plugins.terminal</depends>
 
     <extensions defaultExtensionNs="com.intellij">
-        <projectService serviceImplementation="com.piagent.launcher.services.PiTerminalService"/>
-        <projectService serviceImplementation="com.piagent.launcher.services.PiDiffWatcher"/>
-        <projectService serviceImplementation="com.piagent.launcher.services.PiFileWatcher"/>
-
-        <applicationService serviceImplementation="com.piagent.launcher.settings.PiSettings"/>
+        <!-- Services are registered via @Service annotations -->
 
         <applicationConfigurable
                 parentId="tools"
