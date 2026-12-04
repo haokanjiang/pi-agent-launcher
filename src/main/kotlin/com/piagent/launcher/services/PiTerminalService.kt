@@ -3,12 +3,14 @@ package com.piagent.launcher.services
 import com.piagent.launcher.settings.PiSettings
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JComponent
 import javax.swing.Timer
@@ -18,10 +20,11 @@ import javax.swing.Timer
  * Creates a "Pi" tab inside the IDE's Terminal tool window.
  */
 @Service(Service.Level.PROJECT)
-class PiTerminalService(private val project: Project) {
+class PiTerminalService(private val project: Project) : Disposable {
 
     private val logger = Logger.getInstance(PiTerminalService::class.java)
     private val terminalComponent = AtomicReference<JComponent?>(null)
+    private val timers = CopyOnWriteArrayList<Timer>()
     private var sendTextFn: ((String, Boolean) -> Unit)? = null
     private var isInitialized = false
 
@@ -40,11 +43,14 @@ class PiTerminalService(private val project: Project) {
         }
 
         try {
+            stopAllTimers()
             showNotification("Starting Pi...", NotificationType.INFORMATION)
             val workingDir = project.basePath ?: System.getProperty("user.home")
             createTerminalTab(workingDir)
             isInitialized = true
             PiStatusWidget.update(project)
+            // Watch Pi's file changes (idempotent). Deferred editor opening lives in PiFileWatcher.
+            PiFileWatcher.getInstance(project).startWatching()
             startPiWithDelay()
         } catch (e: Exception) {
             logger.error("Failed to launch Pi terminal", e)
@@ -168,13 +174,16 @@ class PiTerminalService(private val project: Project) {
                     if (fn != null) {
                         fn(command, true)
                         stop()
+                        timers.remove(this)
                     } else if (attempts > 20) {
                         logger.warn("Terminal not ready after 6s")
                         stop()
+                        timers.remove(this)
                     }
                 }
             }
         }
+        timers.add(timer)
         timer.start()
     }
 
@@ -205,6 +214,7 @@ class PiTerminalService(private val project: Project) {
      * Reset state so terminal can be re-launched.
      */
     fun reset() {
+        stopAllTimers()
         terminalComponent.set(null)
         sendTextFn = null
         isInitialized = false
@@ -233,24 +243,45 @@ class PiTerminalService(private val project: Project) {
                             val isConnected = connector.javaClass.getMethod("isConnected").invoke(connector) as Boolean
                             if (!isConnected && isInitialized) {
                                 stop()
+                                timers.remove(this)
                                 handleProcessExit()
                             }
                         }
                     } catch (_: Exception) {
                         // Widget disposed, stop monitoring
                         stop()
+                        timers.remove(this)
                     }
                 }
             }
         }
+        timers.add(checkTimer)
+
         // Start monitoring after pi has had time to start
-        Timer(5000, null).apply {
+        val startTimer = Timer(5000, null).apply {
             isRepeats = false
             addActionListener {
-                checkTimer.start()
+                if (!project.isDisposed) {
+                    checkTimer.start()
+                }
             }
-            start()
         }
+        timers.add(startTimer)
+        startTimer.start()
+    }
+
+    private fun stopAllTimers() {
+        for (timer in timers) {
+            timer.stop()
+        }
+        timers.clear()
+    }
+
+    override fun dispose() {
+        stopAllTimers()
+        terminalComponent.set(null)
+        sendTextFn = null
+        isInitialized = false
     }
 
     private fun handleProcessExit() {

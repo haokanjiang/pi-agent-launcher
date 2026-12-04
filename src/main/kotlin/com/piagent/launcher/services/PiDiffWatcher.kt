@@ -4,13 +4,17 @@ import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffManager
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
@@ -19,13 +23,19 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Watches for file changes made by Pi and shows diff previews in the IDE.
+ *
+ * VFS events arrive on the EDT inside a write action, so diff editors are opened later,
+ * outside of that write action (otherwise the editor subsystem blocks the whole IDE).
  */
 @Service(Service.Level.PROJECT)
 class PiDiffWatcher(private val project: Project) : Disposable {
 
     private val logger = Logger.getInstance(PiDiffWatcher::class.java)
     private val snapshots = ConcurrentHashMap<String, String>()
+
+    @Volatile
     private var isWatching = false
+
     private var connection: MessageBusConnection? = null
 
     fun startWatching() {
@@ -38,7 +48,7 @@ class PiDiffWatcher(private val project: Project) : Disposable {
 
         connection = project.messageBus.connect(this).also { conn ->
             conn.subscribe(
-                com.intellij.openapi.vfs.VirtualFileManager.VFS_CHANGES,
+                VirtualFileManager.VFS_CHANGES,
                 object : BulkFileListener {
                     override fun after(events: List<VFileEvent>) {
                         if (!isWatching) return
@@ -76,6 +86,9 @@ class PiDiffWatcher(private val project: Project) : Disposable {
 
         if (originalContent == newContent) return
 
+        // Mark the new content as the baseline so repeated saves don't spawn one diff tab per save.
+        snapshots[filePath] = newContent
+
         val diffContentFactory = DiffContentFactory.getInstance()
         val request = SimpleDiffRequest(
             "Pi Agent: Changes to ${vFile.name}",
@@ -89,25 +102,31 @@ class PiDiffWatcher(private val project: Project) : Disposable {
     }
 
     private fun snapshotOpenFiles() {
-        val projectPath = project.basePath ?: return
         val fileDocManager = FileDocumentManager.getInstance()
-        fileDocManager.unsavedDocuments.forEach { doc ->
-            val vFile = fileDocManager.getFile(doc)
-            if (vFile != null && vFile.path.startsWith(projectPath)) {
-                snapshots[vFile.path] = doc.text
-            }
+        for (vFile in FileEditorManager.getInstance(project).openFiles) {
+            val document = fileDocManager.getDocument(vFile) ?: continue
+            snapshots[vFile.path] = document.text
         }
     }
 
     private fun handleFileChange(file: VirtualFile) {
-        val filePath = file.path
         val projectPath = project.basePath ?: return
+        val filePath = file.path
 
         if (!filePath.startsWith(projectPath)) return
+        if (!snapshots.containsKey(filePath)) return
 
-        if (snapshots.containsKey(filePath)) {
-            showDiff(filePath)
-        }
+        // Defer: we are inside a VFS write action here.
+        ApplicationManager.getApplication().invokeLater({
+            if (!isWatching || project.isDisposed) return@invokeLater
+            if (snapshots.containsKey(filePath)) {
+                try {
+                    showDiff(filePath)
+                } catch (e: Exception) {
+                    logger.warn("Failed to show diff for $filePath: ${e.message}")
+                }
+            }
+        }, ModalityState.defaultModalityState())
     }
 
     override fun dispose() {
